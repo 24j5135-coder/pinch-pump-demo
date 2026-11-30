@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>ピンチで空気入れ</title>
+  <!-- p5.js は同じフォルダに入れてある(ネットがなくても動く) -->
+  <script src="p5.min.js"></script>
+  <style>
+    html, body { margin: 0; padding: 0; overflow: hidden; background: #fdf6ec; overscroll-behavior: none;
+                 -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+    canvas { display: block; touch-action: none; }
+    #panel { position: fixed; left: 10px; bottom: 10px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+             font-family: sans-serif; }
+    #panel button { font-size: 14px; padding: 8px 12px; border: 1px solid #c9b8a0; border-radius: 18px;
+                    background: rgba(255,255,255,0.85); color: #5a4a3a; touch-action: manipulation; }
+    #panel button.on { background: #e8835a; color: #fff; border-color: #e8835a; }
+    #panel.hidden button:not(#gear) { display: none; }
+  </style>
+</head>
+<body>
+  <div id="panel" class="hidden">
+    <button id="gear">⚙</button>
+    <button id="btnTone"></button>
+    <button id="btnMode"></button>
+    <button id="btnSound"></button>
+    <button id="btnReverb"></button>
+    <button id="btnReset">リセット</button>
+  </div>
+  <script src="sketch.js"></script>
+</body>
+</html>
