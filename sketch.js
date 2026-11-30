@@ -201,17 +201,29 @@ function startDemo() {
   initAudio();
   started = true;
   // 全画面にする(対応していない端末では何もしない)
-  try { if (!fullscreen()) fullscreen(true); } catch (e) {}
+  try {
+    const el = document.documentElement;
+    const req = el.requestFullscreen || el.webkitRequestFullscreen;
+    if (req && !document.fullscreenElement) {
+      const r = req.call(el);
+      if (r && r.catch) r.catch(() => {});   // 全画面にできない端末では何もしない
+    }
+  } catch (e) {}
 }
 
 // 画面をタップして開始(ボタンの上は除く)
+// iPhoneでは、指を「離したとき」(touchend)か click の中でないと音の再生が許可されないので、
+// 開始と音の許可は touchend / click で行う(touchstart では行わない)
 function touchStarted(e) {
   usedTouch = true;
-  if (!started && !(e && e.target && e.target.tagName === 'BUTTON')) startDemo();
 }
-function mousePressed(e) {
-  if (!started && !(e && e.target && e.target.tagName === 'BUTTON')) startDemo();
+function onUserTap(e) {
+  if (e && e.target && e.target.tagName === 'BUTTON') return;
+  if (!started) startDemo();
+  else if (audioCtx && audioCtx.state !== 'running') audioCtx.resume();  // 途中で止まったときの復帰
 }
+document.addEventListener('touchend', onUserTap, { passive: true });
+document.addEventListener('click', onUserTap);
 
 // 指の間隔 d(px)を得る。2本指がなければ null。PCではマウスの上下で代用
 function readDistance(maxD) {
