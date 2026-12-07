@@ -22,6 +22,8 @@ const TOOLS = [
   { label: 'B', fmax: 400 },   // 上限周波数 400Hz
 ];
 const LEVEL          = 0.3;    // 力を溜めるときの音量(実験と同じ)
+// 音の高さの向き。true:溜めるほど高い(パワーが上がっていく感じ)/ false:実験と同じ(円が大きいほど低い)
+const CHARGE_RAISES_PITCH = true;
 const ATTACK_TIME    = 0.01;
 const RELEASE_TIME   = 0.04;
 const MOVE_THRESHOLD = 60;     // 指がこの速さ(px/秒)を超えて動いている間だけ鳴らす(実験と同じ)
@@ -41,6 +43,8 @@ const RING_COLOR = [250, 170, 40];
 
 // ===== 状態 =====
 let modeIndex = 0, toolIndex = 0;
+let soundType = 'charge';   // 'charge'(パワーが溜まる音) / 'sine'(実験と同じ正弦波)
+let sineGain, chGain, chOsc1, chOsc2, chFilter, chLfo;
 let soundOn = true, reverbOn = false;
 let started = false, usedTouch = false;
 let audioCtx, osc, gainNode, wetGain, outBus;
@@ -76,6 +80,7 @@ function windowResized() { resizeCanvas(windowWidth, windowHeight); sizeCircle()
 function setupPanel() {
   const panel = document.getElementById('panel');
   document.getElementById('gear').onclick = () => panel.classList.toggle('hidden');
+  document.getElementById('btnTone').onclick = () => { soundType = soundType === 'sine' ? 'charge' : 'sine'; updatePanel(); };
   document.getElementById('btnMode').onclick = () => { modeIndex = (modeIndex + 1) % MODES.length; result = null; newTarget(); updatePanel(); };
   document.getElementById('btnTool').onclick = () => { toolIndex = (toolIndex + 1) % TOOLS.length; updatePanel(); };
   document.getElementById('btnSound').onclick = () => { soundOn = !soundOn; updatePanel(); };
@@ -84,6 +89,7 @@ function setupPanel() {
   updatePanel();
 }
 function updatePanel() {
+  document.getElementById('btnTone').textContent = soundType === 'sine' ? '音色:正弦波(実験)' : '音色:チャージ';
   document.getElementById('btnMode').textContent = 'モード:' + MODES[modeIndex].label;
   document.getElementById('btnTool').textContent = '道具:' + TOOLS[toolIndex].label;
   const s = document.getElementById('btnSound');
@@ -120,8 +126,21 @@ function initAudio() {
     osc.frequency.value = FREQ_MIN;
     gainNode = audioCtx.createGain();
     gainNode.gain.value = 0;
-    osc.connect(gainNode); gainNode.connect(outBus);
+    sineGain = audioCtx.createGain(); sineGain.gain.value = 0;
+    osc.connect(sineGain); sineGain.connect(gainNode); gainNode.connect(outBus);
     osc.start();
+
+    // パワーが溜まる音:少しずらした2つののこぎり波(うなり)を低域フィルタに通し、うねらせる(ウィーン…)
+    chOsc1 = audioCtx.createOscillator(); chOsc1.type = 'sawtooth'; chOsc1.frequency.value = FREQ_MIN;
+    chOsc2 = audioCtx.createOscillator(); chOsc2.type = 'sawtooth'; chOsc2.frequency.value = FREQ_MIN; chOsc2.detune.value = 12;
+    chFilter = audioCtx.createBiquadFilter(); chFilter.type = 'lowpass'; chFilter.Q.value = 8;
+    const trem = audioCtx.createGain(); trem.gain.value = 0.7;
+    chLfo = audioCtx.createOscillator(); chLfo.type = 'sine'; chLfo.frequency.value = 4;
+    const lfoDepth = audioCtx.createGain(); lfoDepth.gain.value = 0.3;
+    chLfo.connect(lfoDepth); lfoDepth.connect(trem.gain);
+    chGain = audioCtx.createGain(); chGain.gain.value = 0;
+    chOsc1.connect(chFilter); chOsc2.connect(chFilter); chFilter.connect(trem); trem.connect(chGain); chGain.connect(gainNode);
+    chOsc1.start(); chOsc2.start(); chLfo.start();
     applyReverb();
   }
   if (audioCtx.state !== 'running') audioCtx.resume();
@@ -251,16 +270,27 @@ function draw() {
     power = (circleSize - circleMin) / (circleMax - circleMin);
     aim = constrain((inp.mx - width / 2) / (width * 0.4), -1, 1);
     lastPower = power; lastAim = aim;
-    // 音:円が大きいほど低い。上限は道具で変わる
-    freq = FREQ_MIN + (1 - power) * (TOOLS[toolIndex].fmax - FREQ_MIN);
-    if (soundOn && speed > MOVE_THRESHOLD) targetGain = LEVEL;
+    // 音の高さ:CHARGE_RAISES_PITCH で向きを決める。上限は道具で変わる
+    const r = CHARGE_RAISES_PITCH ? power : 1 - power;
+    freq = FREQ_MIN + r * (TOOLS[toolIndex].fmax - FREQ_MIN);
+    if (soundType === 'charge') {
+      // チャージの音は、指を置いている間ずっと鳴り、溜まるほど大きくなる
+      if (soundOn) targetGain = LEVEL * (0.35 + power * 0.65);
+    } else if (soundOn && speed > MOVE_THRESHOLD) targetGain = LEVEL;
   } else {
     if (holding) { holding = false; throwIt(lastPower, lastAim); }
     prevD = null; prevMs = null; speed = 0;
   }
   if (audioCtx) {
-    osc.frequency.setTargetAtTime(freq, audioCtx.currentTime, 0.01);
-    gainNode.gain.setTargetAtTime(targetGain, audioCtx.currentTime, targetGain > 0 ? ATTACK_TIME : RELEASE_TIME);
+    const t0 = audioCtx.currentTime, charge = soundType === 'charge';
+    osc.frequency.setTargetAtTime(freq, t0, 0.01);
+    chOsc1.frequency.setTargetAtTime(freq * 0.5, t0, 0.02);
+    chOsc2.frequency.setTargetAtTime(freq * 0.5, t0, 0.02);
+    chFilter.frequency.setTargetAtTime(300 + power * 4000, t0, 0.05);   // 溜まるほど明るく
+    chLfo.frequency.setTargetAtTime(3 + power * 15, t0, 0.05);          // 溜まるほど速くうねる
+    sineGain.gain.setTargetAtTime(charge ? 0 : 1, t0, 0.02);
+    chGain.gain.setTargetAtTime(charge ? 0.8 : 0, t0, 0.02);
+    gainNode.gain.setTargetAtTime(targetGain, t0, targetGain > 0 ? ATTACK_TIME : RELEASE_TIME);
   }
 
   // 着地

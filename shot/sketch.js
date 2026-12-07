@@ -19,6 +19,8 @@ const CHARA = [
   { label: 'キャラB', fmax: 400,  color: [110, 150, 255] },  // 上限周波数 400Hz
 ];
 const LEVEL        = 0.3;      // 引き絞るときの音量(実験と同じ)
+// 音の高さの向き。true:引き絞るほど高い(ゴムが張っていく感じ)/ false:実験と同じ(広げるほど低い)
+const PULL_RAISES_PITCH = true;
 const ATTACK_TIME  = 0.01;
 const RELEASE_TIME = 0.04;
 const MOVE_THRESHOLD = 60;     // 指がこの速さ(px/秒)を超えて動いている間だけ鳴らす(実験と同じ)
@@ -31,6 +33,8 @@ const HIT_RADIUS   = 0.07;     // 的の大きさ(飛距離の最大を1とし�
 
 // ===== 状態 =====
 let charaIndex = 0;
+let soundType = 'rubber';   // 'rubber'(ゴムがきしむ音) / 'sine'(実験と同じ正弦波)
+let sineGain, rubGain, rubOsc, rubFilter, rubLfo, rubNoiseBp;
 let soundOn = true;
 let reverbOn = false;
 let started = false;
@@ -59,6 +63,7 @@ function setup() {
 function setupPanel() {
   const panel = document.getElementById('panel');
   document.getElementById('gear').onclick = () => panel.classList.toggle('hidden');
+  document.getElementById('btnTone').onclick = () => { soundType = soundType === 'sine' ? 'rubber' : 'sine'; updatePanel(); };
   document.getElementById('btnMode').onclick = () => { charaIndex = (charaIndex + 1) % CHARA.length; updatePanel(); };
   document.getElementById('btnSound').onclick = () => { soundOn = !soundOn; updatePanel(); };
   document.getElementById('btnReverb').onclick = () => { reverbOn = !reverbOn; applyReverb(); updatePanel(); };
@@ -66,6 +71,7 @@ function setupPanel() {
   updatePanel();
 }
 function updatePanel() {
+  document.getElementById('btnTone').textContent = soundType === 'sine' ? '音色:正弦波(実験)' : '音色:ゴム';
   document.getElementById('btnMode').textContent = 'キャラ:' + CHARA[charaIndex].label.replace('キャラ', '');
   const s = document.getElementById('btnSound');
   s.textContent = soundOn ? '音:あり' : '音:なし';
@@ -101,8 +107,27 @@ function initAudio() {
     osc.frequency.value = FREQ_MIN;
     gainNode = audioCtx.createGain();
     gainNode.gain.value = 0;
-    osc.connect(gainNode); gainNode.connect(out);
+    sineGain = audioCtx.createGain(); sineGain.gain.value = 0;
+    osc.connect(sineGain); sineGain.connect(gainNode); gainNode.connect(out);
     osc.start();
+
+    // ゴムがきしむ音:のこぎり波を低域フィルタに通し、細かく音量を揺らす(ギギギ…)。こすれるノイズも少し混ぜる
+    rubOsc = audioCtx.createOscillator(); rubOsc.type = 'sawtooth'; rubOsc.frequency.value = FREQ_MIN;
+    rubFilter = audioCtx.createBiquadFilter(); rubFilter.type = 'lowpass'; rubFilter.Q.value = 6;
+    const rubAM = audioCtx.createGain(); rubAM.gain.value = 0.6;
+    rubLfo = audioCtx.createOscillator(); rubLfo.type = 'square'; rubLfo.frequency.value = 20;
+    const lfoDepth = audioCtx.createGain(); lfoDepth.gain.value = 0.4;
+    rubLfo.connect(lfoDepth); lfoDepth.connect(rubAM.gain);
+    const nb = audioCtx.createBuffer(1, audioCtx.sampleRate, audioCtx.sampleRate);
+    const nd = nb.getChannelData(0); for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
+    const noise = audioCtx.createBufferSource(); noise.buffer = nb; noise.loop = true;
+    rubNoiseBp = audioCtx.createBiquadFilter(); rubNoiseBp.type = 'bandpass'; rubNoiseBp.Q.value = 8;
+    const noiseGain = audioCtx.createGain(); noiseGain.gain.value = 0.5;
+    rubGain = audioCtx.createGain(); rubGain.gain.value = 0;
+    rubOsc.connect(rubFilter); rubFilter.connect(rubAM);
+    noise.connect(rubNoiseBp); rubNoiseBp.connect(noiseGain); noiseGain.connect(rubAM);
+    rubAM.connect(rubGain); rubGain.connect(gainNode);
+    rubOsc.start(); rubLfo.start(); noise.start();
     initAudio.out = out;
     applyReverb();
   }
@@ -239,9 +264,12 @@ function draw() {
     aim = constrain(off / L.sideRange, -1, 1);
     pulling = true;
     lastPull = pull; lastAim = aim;
-    // 音:広げる(引き絞る)ほど低い。上限はキャラで変わる
-    freq = FREQ_MIN + (1 - pull) * (CHARA[charaIndex].fmax - FREQ_MIN);
+    // 音の高さ:PULL_RAISES_PITCH で向きを決める。上限はキャラで変わる
+    const r = PULL_RAISES_PITCH ? pull : 1 - pull;
+    freq = FREQ_MIN + r * (CHARA[charaIndex].fmax - FREQ_MIN);
     if (soundOn && speed > MOVE_THRESHOLD) targetGain = LEVEL;
+    // ゴムの音は、止めて引き絞ったままでも小さく張りつめた音を残す
+    else if (soundOn && soundType === 'rubber') targetGain = LEVEL * 0.25 * pull;
   } else {
     if (pulling) {           // 指を離した → 直前の引き絞りで発射
       pulling = false;
@@ -251,8 +279,15 @@ function draw() {
     pull = lerp(pull, 0, 0.3);
   }
   if (audioCtx) {
-    osc.frequency.setTargetAtTime(freq, audioCtx.currentTime, 0.01);
-    gainNode.gain.setTargetAtTime(targetGain, audioCtx.currentTime, targetGain > 0 ? ATTACK_TIME : RELEASE_TIME);
+    const t0 = audioCtx.currentTime, rubber = soundType === 'rubber';
+    osc.frequency.setTargetAtTime(freq, t0, 0.01);
+    rubOsc.frequency.setTargetAtTime(freq * 0.5, t0, 0.01);
+    rubFilter.frequency.setTargetAtTime(freq * 2.5, t0, 0.02);
+    rubNoiseBp.frequency.setTargetAtTime(freq * 2, t0, 0.02);
+    rubLfo.frequency.setTargetAtTime(12 + pull * 30, t0, 0.05);     // 引き絞るほど細かくきしむ
+    sineGain.gain.setTargetAtTime(rubber ? 0 : 1, t0, 0.02);
+    rubGain.gain.setTargetAtTime(rubber ? 0.9 : 0, t0, 0.02);
+    gainNode.gain.setTargetAtTime(targetGain, t0, targetGain > 0 ? ATTACK_TIME : RELEASE_TIME);
   }
 
   // 玉の飛行と着地
