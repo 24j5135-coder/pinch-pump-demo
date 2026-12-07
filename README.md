@@ -1,1 +1,1 @@
-# pinch-pump-demo
+# pinch-demos
