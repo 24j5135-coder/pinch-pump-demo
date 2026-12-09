@@ -189,7 +189,7 @@ function startDemo() {
     if (req && !document.fullscreenElement) { const r = req.call(el); if (r && r.catch) r.catch(() => {}); }
   } catch (e) {}
 }
-function touchStarted() { usedTouch = true; }
+function touchStarted() { if (touches.length > 0) usedTouch = true; }  // マウスでも呼ばれるので、指のときだけ
 function onUserTap(e) {
   if (e && e.target && (e.target.tagName === 'BUTTON' || e.target.tagName === 'A')) return;
   if (!started) startDemo();

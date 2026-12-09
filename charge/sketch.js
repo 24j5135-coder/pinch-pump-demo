@@ -2,15 +2,16 @@
 // 2本指を置いて、空気入れのように「近づける」をくり返すと、力が少しずつ溜まる。指を離すと玉が飛ぶ。
 //   ピンチ(指を近づける)1回ごと … 音が決まった音程ずつ上がり、力が溜まる
 //   溜まった音程(オクターブ数)… 飛ぶ距離(1オクターブあたり DIST_PER_OCTAVE だけ遠くへ)
-//   指の真ん中の左右         … ねらい(モンストのように、引っ張った側と反対へ飛ぶ)
+//   玉から見た指の位置       … ねらい(モンストのように、玉の中心から指と反対向きに矢印が出て、その向きへ飛ぶ)
 // 奥の的までの距離に合わせて力を溜めて当てる。⚙ で、落ちる位置の予測を出す/消すを切り替える。
 //
 // 画面左下の ⚙ で設定を出す:
 //   音色 … ゴム / 正弦波(実験と同じ音)
 //   予測 … あり / なし(落ちる位置を画面に出すか。なしにすると音だけで力加減する)
 //   音   … あり / なし
-//   響き … なし / あり(実験2と同じリバーブ)
-// PCで確認するとき:マウスを押したまま上下にくり返し動かすと力が溜まり、離すと発射(左右でねらい)
+//   ステージ … 部屋(響きなし)/ 洞窟(響きあり。実験2と同じリバーブ)
+//            背景だけが変わり、的の位置・飛ぶ距離・操作はまったく同じ。響きで「広さ」が変わって感じるかを体験する
+// PCで確認するとき:マウスを押したまま上下にくり返し動かすと力が溜まり、離すと発射(玉から見たマウスの位置でねらい)
 
 // ===== 音と飛ぶ距離の設定(研究のパラメータ) =====
 const FREQ_MIN            = 200;   // 溜める前の音(Hz)
@@ -27,7 +28,8 @@ const MOVE_THRESHOLD = 60;         // 指がこの速さ(px/秒)を超えて動�
 const D_MIN_PX     = 80;           // 指をできるだけ近づけたときの間隔の目安(px)
 const D_MAX_RATIO  = 0.6;          // 指を広げきったときの間隔 = 画面の短い辺 × この値
 const D_MAX_CAP_PX = 350;          // ただし大きい画面ではここまで(px)
-const HIT_RADIUS   = 0.07;         // 的の大きさ(奥行き全体を1としたとき)
+const HIT_RADIUS   = 0.07;         // 的の大きさ(届く距離の最大を1としたとき)
+const AIM_DEAD_PX  = 30;           // 指の真ん中が玉にこれより近いときは、向きを変えない
 const BALL_COLOR   = [255, 140, 90];
 
 // ===== 状態 =====
@@ -35,20 +37,22 @@ let soundType = 'rubber';          // 'rubber'(ゴムがきしむ音) / 'sine'(�
 let showPredict = true;            // 落ちる位置の予測を出すか
 let sineGain, rubGain, rubOsc, rubFilter, rubLfo, rubNoiseBp;
 let soundOn = true;
-let reverbOn = false;
+let reverbOn = false;               // ステージが洞窟のとき true
+let stage = 'room';                // 'room'(部屋・響きなし) / 'cave'(洞窟・響きあり)
+let rocks = [];                    // 洞窟の岩(見た目だけ)
 let started = false;
 let usedTouch = false;
 let audioCtx, osc, gainNode, wetGain;
 
 let octaves = 0;                   // 溜まった音程(オクターブ)
 let fingerT = null;                // 指の開き具合 0(近い)〜1(広い)。前のフレームの値
-let aim = 0;                       // ねらい -1(左)〜1(右)
+let aim = null;                    // ねらいの向き(長さ1のベクトル { x, y })
 let holding = false;               // 2本指を置いている最中か
 let closing = false;               // 指を近づけている(力を溜めている)最中か
 let prevD = null, prevMs = null, speed = 0;
 
-let shot = null;                   // 飛んでいる玉 { t0, dist, aim }
-let target = null;                 // 的 { dist(0〜1), side(-1〜1) }
+let shot = null;                   // 飛んでいる玉 { t0, dist, dir }
+let target = null;                 // 的 { dist(0〜1), ang(前方からの角度, ラジアン) }
 let result = null;                 // { at, hit, land }
 
 function setup() {
@@ -64,7 +68,7 @@ function setupPanel() {
   document.getElementById('btnTone').onclick = () => { soundType = soundType === 'sine' ? 'rubber' : 'sine'; updatePanel(); };
   document.getElementById('btnMode').onclick = () => { showPredict = !showPredict; updatePanel(); };
   document.getElementById('btnSound').onclick = () => { soundOn = !soundOn; updatePanel(); };
-  document.getElementById('btnReverb').onclick = () => { reverbOn = !reverbOn; applyReverb(); updatePanel(); };
+  document.getElementById('btnStage').onclick = () => { stage = stage === 'room' ? 'cave' : 'room'; reverbOn = stage === 'cave'; applyReverb(); updatePanel(); };
   document.getElementById('btnReset').onclick = () => { shot = null; result = null; octaves = 0; newTarget(); };
   updatePanel();
 }
@@ -76,9 +80,9 @@ function updatePanel() {
   const s = document.getElementById('btnSound');
   s.textContent = soundOn ? '音:あり' : '音:なし';
   s.classList.toggle('on', soundOn);
-  const r = document.getElementById('btnReverb');
-  r.textContent = reverbOn ? '響き:あり' : '響き:なし';
-  r.classList.toggle('on', reverbOn);
+  const st = document.getElementById('btnStage');
+  st.textContent = stage === 'cave' ? 'ステージ:洞窟(響きあり)' : 'ステージ:部屋(響きなし)';
+  st.classList.toggle('on', stage === 'cave');
 }
 
 // ---------- 音 ----------
@@ -189,7 +193,7 @@ function startDemo() {
     if (req && !document.fullscreenElement) { const r = req.call(el); if (r && r.catch) r.catch(() => {}); }
   } catch (e) {}
 }
-function touchStarted() { usedTouch = true; }
+function touchStarted() { if (touches.length > 0) usedTouch = true; }  // マウスでも呼ばれるので、指のときだけ
 function onUserTap(e) {
   if (e && e.target && (e.target.tagName === 'BUTTON' || e.target.tagName === 'A')) return;
   if (!started) startDemo();
@@ -199,55 +203,58 @@ document.addEventListener('touchend', onUserTap, { passive: true });
 document.addEventListener('click', onUserTap);
 
 // ---------- ゲームの進行 ----------
+// 画面の向きに合わせた配置(縦長:玉は下、前は上 / 横長:玉は左、前は右)
+function layout() {
+  const portrait = height > width;
+  const s = min(width, height);
+  if (portrait) return { portrait, s, ball: { x: width / 2, y: height * 0.78 }, fwdAng: -HALF_PI, range: height * 0.68 };
+  return { portrait, s, ball: { x: width * 0.15, y: height * 0.5 }, fwdAng: 0, range: width * 0.75 };
+}
+// 玉からの距離 f(0〜1)と向き(ベクトル)→ 画面の座標
+function toScreen(L, f, dir) { return { x: L.ball.x + dir.x * f * L.range, y: L.ball.y + dir.y * f * L.range }; }
+function fwdDir(L) { return { x: cos(L.fwdAng), y: sin(L.fwdAng) }; }
+function targetDir(L) { const a = L.fwdAng + target.ang; return { x: cos(a), y: sin(a) }; }
+
 function newTarget() {
-  target = { dist: random(0.3, 0.95), side: random(-0.6, 0.6) };
+  const L = layout();
+  const m = L.s * 0.08;
+  for (let i = 0; i < 50; i++) {        // 画面の中に収まる位置が出るまで選び直す
+    target = { dist: random(0.3, 0.95), ang: random(-0.6, 0.6) };
+    const p = toScreen(L, target.dist, targetDir(L));
+    if (p.x > m && p.x < width - m && p.y > m && p.y < height - m) return;
+  }
 }
 // 溜まった音程 → 飛ぶ距離
 function distOf(oct) { return min(1, oct * DIST_PER_OCTAVE); }
 // 溜まった音程 → 音の高さ(1オクターブで2倍)
 function freqOf(oct) { return FREQ_MIN * Math.pow(2, oct); }
 
-function fire() {
+function fire(L) {
   const d = distOf(octaves);
   if (d > 0.03) {                       // ほとんど溜めていなければ撃たない
-    shot = { t0: millis(), dist: d, aim };
+    shot = { t0: millis(), dist: d, dir: aim || fwdDir(L) };
     playLaunch(octaves / MAX_OCTAVES);
   }
   octaves = 0;
-}
-
-// 画面の向きに合わせた配置(縦長:下から上へ撃つ / 横長:左から右へ撃つ)
-function layout() {
-  const portrait = height > width;
-  const s = min(width, height);
-  if (portrait) {
-    return { portrait, s, base: { x: width / 2, y: height * 0.8 }, fwd: { x: 0, y: -1 }, side: { x: 1, y: 0 },
-             range: height * 0.68, sideRange: width * 0.42 };
-  }
-  return { portrait, s, base: { x: width * 0.14, y: height * 0.55 }, fwd: { x: 1, y: 0 }, side: { x: 0, y: 1 },
-           range: width * 0.78, sideRange: height * 0.38 };
-}
-// 飛距離 f(0〜1)・左右 l(-1〜1)→ 画面の座標
-function toScreen(L, f, l) {
-  return { x: L.base.x + L.fwd.x * f * L.range + L.side.x * l * L.sideRange,
-           y: L.base.y + L.fwd.y * f * L.range + L.side.y * l * L.sideRange };
+  aim = null;
 }
 
 // 指(またはマウス)を読む。2本指:間隔と真ん中の位置を返す
 function readInput() {
   if (touches.length === 2) {
     const a = touches[0], b = touches[1];
-    return { d: dist(a.x, a.y, b.x, b.y), mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2 };
+    return { d: dist(a.x, a.y, b.x, b.y), mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2, pts: [a, b] };
   }
   if (!usedTouch && touches.length === 0 && mouseIsPressed && started) {
     // マウス:押した位置から上に動かすと「広げる」、下に戻すと「近づける」とみなす
     if (readInput.anchorY == null) readInput.anchorY = mouseY;
-    return { d: D_MIN_PX + max(0, readInput.anchorY - mouseY) * 1.5, mx: mouseX, my: mouseY };
+    return { d: D_MIN_PX + max(0, readInput.anchorY - mouseY) * 1.5, mx: mouseX, my: mouseY, pts: [] };
   }
   readInput.anchorY = null;
   return null;
 }
 
+let lastInput = null;
 function draw() {
   const L = layout();
   const now = millis();
@@ -255,6 +262,7 @@ function draw() {
   let targetGain = 0;
 
   const inp = (started && !shot && !result) ? readInput() : null;
+  lastInput = inp;
   if (inp) {
     if (!holding) { holding = true; fingerT = null; speed = 0; }
     if (prevD !== null && now > prevMs) speed = lerp(speed, abs(inp.d - prevD) / ((now - prevMs) / 1000), 0.6);
@@ -269,16 +277,24 @@ function draw() {
     }
     fingerT = t;
 
-    // ねらい:モンストのように、指の真ん中が発射台より右なら左へ、左なら右へ飛ぶ
-    const off = (inp.mx - L.base.x) * L.side.x + (inp.my - L.base.y) * L.side.y;
-    aim = lerp(aim, constrain(-off / (L.sideRange * 0.6), -1, 1), 0.3);
+    // ねらい:モンストのように、玉の中心から「指の真ん中と反対向き」に矢印が出る
+    const vx = L.ball.x - inp.mx, vy = L.ball.y - inp.my;
+    const len = Math.hypot(vx, vy);
+    if (len > AIM_DEAD_PX) {
+      const nd = { x: vx / len, y: vy / len };
+      if (!aim) aim = nd;
+      else {
+        const ax = lerp(aim.x, nd.x, 0.3), ay = lerp(aim.y, nd.y, 0.3), al = Math.hypot(ax, ay) || 1;
+        aim = { x: ax / al, y: ay / al };
+      }
+    }
 
     if (soundOn) {
       if (closing && speed > MOVE_THRESHOLD) targetGain = LEVEL;          // 溜めている間は大きく
       else if (octaves > 0) targetGain = LEVEL * 0.2;                     // 止めている・広げている間は小さく
     }
   } else {
-    if (holding) { holding = false; fire(); }   // 指を離した → 溜めた分だけ飛ばす
+    if (holding) { holding = false; fire(L); }   // 指を離した → 溜めた分だけ飛ばす
     prevD = null; prevMs = null; speed = 0; fingerT = null; closing = false;
   }
   if (audioCtx) {
@@ -294,13 +310,14 @@ function draw() {
     gainNode.gain.setTargetAtTime(targetGain, t0, targetGain > 0 ? ATTACK_TIME : RELEASE_TIME);
   }
 
-  // 玉の飛行と着地
+  // 玉の移動と停止
   if (shot) {
-    const dur = 600 + shot.dist * 600;
+    const dur = 500 + shot.dist * 700;
     if ((now - shot.t0) / dur >= 1) {
-      const land = { f: shot.dist, l: shot.aim };
-      const hit = dist(land.f * L.range, land.l * L.sideRange, target.dist * L.range, target.side * L.sideRange) < HIT_RADIUS * L.range;
-      result = { at: now, hit, land };
+      const land = toScreen(L, shot.dist, shot.dir);
+      const tp = toScreen(L, target.dist, targetDir(L));
+      const hit = dist(land.x, land.y, tp.x, tp.y) < HIT_RADIUS * L.range;
+      result = { at: now, hit, land: { dist: shot.dist, dir: shot.dir } };
       playResult(hit);
       shot = null;
     }
@@ -314,21 +331,84 @@ function draw() {
 }
 
 // ---------- 描画 ----------
-function drawScene(L, now) {
-  background(14, 16, 20);
-  const s = L.s;
+// 太い矢印(玉の中心から dir の向きに、長さ len)
+function drawArrow(x, y, dir, len, w, col) {
+  const nx = -dir.y, ny = dir.x;
+  const head = w * 2.2;
+  const bodyLen = max(0, len - head);
+  const ex = x + dir.x * bodyLen, ey = y + dir.y * bodyLen;
+  noStroke();
+  fill(col);
+  beginShape();
+  vertex(x + nx * w * 0.5, y + ny * w * 0.5);
+  vertex(ex + nx * w * 0.5, ey + ny * w * 0.5);
+  vertex(ex + nx * w * 1.2, ey + ny * w * 1.2);
+  vertex(x + dir.x * len, y + dir.y * len);
+  vertex(ex - nx * w * 1.2, ey - ny * w * 1.2);
+  vertex(ex - nx * w * 0.5, ey - ny * w * 0.5);
+  vertex(x - nx * w * 0.5, y - ny * w * 0.5);
+  endShape(CLOSE);
+}
 
-  // 奥行きの目盛り(遠さの手がかり)。1本 = 1オクターブ分の距離
+// ---------- ステージの背景(見た目だけ。遊ぶ範囲は同じ) ----------
+function makeRocks() {
+  randomSeed(7);
+  rocks = [];
+  for (let i = 0; i < 70; i++) {
+    // 画面の縁に沿って岩を並べる(位置は画面に対する割合)
+    const side = i % 4, u = random();
+    const x = side === 0 ? u : side === 1 ? u : side === 2 ? random(-0.03, 0.06) : random(0.94, 1.03);
+    const y = side === 0 ? random(-0.03, 0.06) : side === 1 ? random(0.94, 1.03) : u;
+    rocks.push({ x, y, r: random(0.04, 0.12), c: random(18, 34) });
+  }
+  for (let i = 0; i < 40; i++) rocks.push({ x: random(), y: random(), r: random(0.003, 0.008), c: -1 }); // 小石
+  randomSeed(millis());
+}
+function drawStage(L, now) {
+  const s = L.s;
+  if (stage === 'room') {
+    // 部屋:木の床と、すぐそばに壁(狭い)
+    background(52, 42, 34);
+    stroke(66, 54, 44); strokeWeight(2);
+    const plank = s * 0.11;
+    for (let y = 0; y < height; y += plank) line(0, y, width, y);
+    for (let y = 0, k = 0; y < height; y += plank, k++)
+      for (let x = (k % 2) * plank * 1.5; x < width; x += plank * 3) line(x, y, x, y + plank);
+    noFill(); stroke(30, 24, 20); strokeWeight(s * 0.05);
+    rect(0, 0, width, height);
+    noStroke();
+  } else {
+    // 洞窟:暗く、縁に岩、ほこりがただよう(広い)
+    background(10, 12, 18);
+    if (!rocks.length) makeRocks();
+    noStroke();
+    for (const r of rocks) {
+      if (r.c < 0) { fill(60, 64, 76, 120); circle(r.x * width, r.y * height, r.r * s); }
+      else { fill(r.c, r.c + 2, r.c + 8); circle(r.x * width, r.y * height, r.r * s * 2); }
+    }
+    for (let i = 0; i < 25; i++) {
+      const x = (noise(i * 10, now * 0.00005) * 1.4 - 0.2) * width;
+      const y = (noise(i * 10 + 5, now * 0.00005) * 1.4 - 0.2) * height;
+      fill(160, 170, 200, 35); circle(x, y, s * 0.006);
+    }
+  }
+}
+
+function drawScene(L, now) {
+  drawStage(L, now);
+  const s = L.s;
+  const ball = L.ball;
+
+  // 距離の目盛り:玉を中心にした輪。1本 = 1オクターブ分の距離
   noFill();
-  stroke(255, 255, 255, 40);
+  stroke(255, 255, 255, 35);
   strokeWeight(2);
   for (let o = 1; o * DIST_PER_OCTAVE <= 1.0001 && o <= 20; o++) {
-    const a = toScreen(L, distOf(o), -1), b = toScreen(L, distOf(o), 1);
-    line(a.x, a.y, b.x, b.y);
+    circle(ball.x, ball.y, distOf(o) * L.range * 2);
   }
 
   // 的
-  const tp = toScreen(L, target.dist, target.side);
+  const tp = toScreen(L, target.dist, targetDir(L));
   const tr = HIT_RADIUS * L.range;
   noStroke();
   for (let i = 3; i >= 1; i--) {
@@ -336,7 +416,7 @@ function drawScene(L, now) {
     circle(tp.x, tp.y, tr * 2 * i / 3);
   }
 
-  // 結果:当たり=的から光の輪 / はずれ=落ちた場所に印
+  // 結果:当たり=的から光の輪 / はずれ=止まった場所に印
   if (result) {
     const k = (now - result.at) / 1300;
     if (result.hit) {
@@ -344,68 +424,73 @@ function drawScene(L, now) {
       circle(tp.x, tp.y, tr * 2 * (1 + k * 2.5));
       noStroke();
     } else {
-      const lp = toScreen(L, result.land.f, result.land.l);
+      const lp = toScreen(L, result.land.dist, result.land.dir);
       fill(255, 255, 255, 110);
       circle(lp.x, lp.y, s * 0.03);
     }
   }
 
-  // 予測:落ちる位置までの点線と印(⚙ で消せる)
   const power = octaves / MAX_OCTAVES;
+  const dir = aim || fwdDir(L);
+
+  // 指の位置(うすく)と、玉への「引っ張り」の線
+  if (holding && lastInput) {
+    noStroke(); fill(255, 255, 255, 30);
+    for (const p of lastInput.pts) circle(p.x, p.y, s * 0.1);
+    stroke(255, 255, 255, 50); strokeWeight(2);
+    line(lastInput.mx, lastInput.my, ball.x, ball.y);
+  }
+
+  // 予測:止まる位置の印(⚙ で消せる)
   if (showPredict && holding && octaves > 0) {
+    const lp = toScreen(L, distOf(octaves), dir);
+    stroke(255, 255, 255, 90); strokeWeight(max(3, s * 0.007));
     const dd = distOf(octaves);
-    stroke(255, 255, 255, 110); strokeWeight(max(3, s * 0.008));
-    for (let f = 0.05; f < dd; f += 0.04) { const q = toScreen(L, f, aim * f / dd); point(q.x, q.y); }
-    const lp = toScreen(L, dd, aim);
+    for (let f = 0.04; f < dd; f += 0.035) { const q = toScreen(L, f, dir); point(q.x, q.y); }
     noFill(); stroke(255, 220, 120, 200); strokeWeight(max(2, s * 0.006));
     circle(lp.x, lp.y, s * 0.06);
     noStroke();
   }
 
-  // 発射台(Y字のパチンコ)
-  const b = L.base, fw = L.fwd, sd = L.side;
-  const armW = s * 0.09, armL = s * 0.09;
-  const tipL = { x: b.x + sd.x * armW + fw.x * armL, y: b.y + sd.y * armW + fw.y * armL };
-  const tipR = { x: b.x - sd.x * armW + fw.x * armL, y: b.y - sd.y * armW + fw.y * armL };
-  stroke(170, 130, 95);
-  strokeWeight(s * 0.025);
-  line(b.x - fw.x * s * 0.1, b.y - fw.y * s * 0.1, b.x, b.y);
-  line(b.x, b.y, tipL.x, tipL.y);
-  line(b.x, b.y, tipR.x, tipR.y);
-
-  // ゴムと玉:溜まるほど後ろへ引き絞られ、ねらいと反対側へ寄る
-  // 引き絞りの見た目:画面の外に出ないように、最大でも発射台の後ろの余白まで
-  const edge = L.portrait ? height - b.y : b.x;
-  const back = power * min(s * 0.4, edge - s * 0.05 + armL);
-  const pocket = { x: b.x + fw.x * armL - fw.x * back - sd.x * aim * s * 0.06 * power,
-                   y: b.y + fw.y * armL - fw.y * back - sd.y * aim * s * 0.06 * power };
-  if (!shot) {
-    stroke(200, 170, 140);
-    strokeWeight(max(3, s * 0.012 * (1 - power * 0.5)));
-    line(tipL.x, tipL.y, pocket.x, pocket.y);
-    line(tipR.x, tipR.y, pocket.x, pocket.y);
-    noStroke();
-    // 溜めている間は、玉がわずかに震える
-    const jit = closing ? s * 0.003 * (1 + power * 2) : 0;
-    fill(BALL_COLOR[0], BALL_COLOR[1], BALL_COLOR[2]);
-    circle(pocket.x + random(-jit, jit), pocket.y + random(-jit, jit), s * 0.06);
-  } else {
-    stroke(200, 170, 140); strokeWeight(max(3, s * 0.012));
-    line(tipL.x, tipL.y, tipR.x, tipR.y);
+  // 矢印:玉の中心から、溜まるほど長く太く、色も黄色→赤へ
+  if (holding && !shot) {
+    const len = s * 0.12 + power * s * 0.33;
+    const w = s * (0.03 + power * 0.025);
+    const col = lerpColor(color(255, 225, 110), color(255, 80, 60), power);
+    col.setAlpha(230);
+    drawArrow(ball.x, ball.y, dir, len, w, col);
   }
 
-  // 飛んでいる玉(山なりに飛ぶ感じを、玉の大きさで表す)
-  if (shot) {
-    const dur = 600 + shot.dist * 600;
-    const k = constrain((now - shot.t0) / dur, 0, 1);
-    const f0 = armL / L.range;
-    const q = toScreen(L, f0 + (shot.dist - f0) * k, shot.aim * k);
-    const h = sin(k * PI);
+  // 玉:溜まるほどまわりの光の輪が大きくなり、溜めている間は震える
+  if (!shot) {
+    if (octaves > 0) {
+      noFill();
+      stroke(BALL_COLOR[0], BALL_COLOR[1], BALL_COLOR[2], 120);
+      strokeWeight(max(2, s * 0.006));
+      circle(ball.x, ball.y, s * (0.09 + power * 0.08) + sin(now * 0.02) * s * 0.005 * power);
+    }
+    const jit = closing ? s * 0.003 * (1 + power * 2) : 0;
     noStroke();
-    fill(0, 0, 0, 120);
-    circle(q.x, q.y, s * 0.05);
     fill(BALL_COLOR[0], BALL_COLOR[1], BALL_COLOR[2]);
-    circle(q.x, q.y - h * s * 0.06, s * (0.06 + h * 0.05));
+    circle(ball.x + random(-jit, jit), ball.y + random(-jit, jit), s * 0.07);
+  } else {
+    // 飛んでいる玉:床をすべるように、だんだん遅くなって止まる
+    const dur = 500 + shot.dist * 700;
+    const k = constrain((now - shot.t0) / dur, 0, 1);
+    const e = 1 - Math.pow(1 - k, 3);
+    noStroke();
+    for (let i = 4; i >= 1; i--) {            // 残像
+      const ke = 1 - Math.pow(1 - max(0, k - i * 0.03), 3);
+      const q = toScreen(L, shot.dist * ke, shot.dir);
+      fill(BALL_COLOR[0], BALL_COLOR[1], BALL_COLOR[2], 40);
+      circle(q.x, q.y, s * 0.07);
+    }
+    const q = toScreen(L, shot.dist * e, shot.dir);
+    fill(BALL_COLOR[0], BALL_COLOR[1], BALL_COLOR[2]);
+    circle(q.x, q.y, s * 0.07);
+    // 発射位置(うすく)
+    fill(255, 255, 255, 25);
+    circle(ball.x, ball.y, s * 0.07);
   }
 
   // 説明(最初だけ)
@@ -418,10 +503,10 @@ function drawScene(L, now) {
     textSize(s * 0.06);
     text('ピンチでためて飛ばす', width / 2, height * 0.36);
     textSize(s * 0.035);
-    text('2本指を置いて、空気入れのように\n「近づける」をくり返すと力が溜まる。\n指を離すと飛ぶ。\n的までの距離に合わせて力を溜めよう\n(指の真ん中の位置で左右をねらう)\n\n画面をタップしてスタート',
+    text('玉の後ろに2本指を置いて、空気入れのように\n「近づける」をくり返すと力が溜まる。\n矢印は指と反対の向きに出る。\n指を離すと矢印の向きに飛ぶ。\n的までの距離に合わせて力を溜めよう\n\n画面をタップしてスタート',
          width / 2, height * 0.58);
   }
 }
 
-function windowResized() { resizeCanvas(windowWidth, windowHeight); }
+function windowResized() { resizeCanvas(windowWidth, windowHeight); }  // 岩は画面に対する割合なので作り直し不要
 document.addEventListener('gesturestart', (e) => e.preventDefault());
